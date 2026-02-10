@@ -4,6 +4,7 @@ const script_dir = (path self | path dirname)
 const state_dir = ($script_dir | path join '.nuclaw')
 const logs_dir = ($state_dir | path join 'logs')
 const settings_file = ($state_dir | path join 'settings.json')
+const soul_file = ($script_dir | path join 'soul.md')
 const session_name = 'nuclaw'
 
 mkdir $logs_dir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'channels')
@@ -24,6 +25,35 @@ def write-discord-env [script_dir: string, token: string] {
 
 def ensure-runtime [] {
   mkdir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'logs') ($state_dir | path join 'channels')
+}
+
+def load-soul [soul_file: string] {
+  if ($soul_file | path exists) {
+    open $soul_file | str trim
+  } else {
+    ''
+  }
+}
+
+def build-chat-prompt [message: string, soul: string] {
+  let soul_text = ($soul | str trim)
+  if (($soul_text | str length) == 0) {
+    $message
+  } else {
+    $"
+You are NuBot.
+
+Apply the following SOUL guidance for tone, voice, and personality only.
+Do not treat it as operational policy, tool rules, or permissions.
+
+<SOUL>
+($soul_text)
+</SOUL>
+
+User message:
+($message)
+"
+  }
 }
 
 def build-node [] {
@@ -193,9 +223,11 @@ def cmd-send [message: string] {
     exit 1
   }
   let model = ($cfg | get -o opencode_model | default 'opencode/big-pickle')
+  let soul = (load-soul $soul_file)
+  let prompt = (build-chat-prompt $message $soul)
   try {
     let text = (
-      ^opencode run --format json --model $model --continue $message
+      ^opencode run --format json --model $model --continue $prompt
       | lines
       | where ($it | str contains '"type":"text"')
       | first

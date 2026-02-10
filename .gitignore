@@ -9,6 +9,8 @@ dist/
 .nuclaw/channels
 .nuclaw/whatsapp-session/
 .nuclaw/queue/
+.nuclaw/agent/
+.nuclaw/runs/
 .nuclaw/reset_flag
 .nuclaw/settings.json
 .wwebjs_cache
