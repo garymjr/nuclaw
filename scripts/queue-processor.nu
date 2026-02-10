@@ -1,14 +1,15 @@
 #!/usr/bin/env nu
 
 const script_dir = (path self | path dirname | path dirname)
-const state_dir = ($script_dir | path join '.nuclaw')
+const state_dir = ($nu.home-path | path join '.nuclaw')
 const queue_incoming = ($state_dir | path join 'queue' 'incoming')
 const queue_processing = ($state_dir | path join 'queue' 'processing')
 const queue_outgoing = ($state_dir | path join 'queue' 'outgoing')
 const log_file = ($state_dir | path join 'logs' 'queue.log')
 const reset_flag = ($state_dir | path join 'reset_flag')
 const settings_file = ($state_dir | path join 'settings.json')
-const soul_file = ($script_dir | path join 'soul.md')
+const soul_file = ($state_dir | path join 'SOUL.md')
+const agents_file = ($state_dir | path join 'AGENTS.md')
 const agent_pending_dir = ($state_dir | path join 'agent' 'pending')
 const runs_dir = ($state_dir | path join 'runs')
 
@@ -21,17 +22,34 @@ def log [level: string, message: string, log_file: string] {
   ($row + "\n") | save --append $log_file
 }
 
-def opencode_model [settings_file: string] {
+def configured_model [settings_file: string] {
   if ($settings_file | path exists) {
     let settings = (open $settings_file)
-    let configured = ($settings | get -o opencode_model | default '')
-    if (($configured | str trim | str length) > 0) {
-      $configured
+    let pi_model = ($settings | get -o pi_model | default '' | str trim)
+    if (($pi_model | str length) > 0) {
+      $pi_model
     } else {
-      'opencode/big-pickle'
+      ($settings | get -o opencode_model | default '' | str trim)
     }
   } else {
-    'opencode/big-pickle'
+    ''
+  }
+}
+
+def resolve_provider_model [configured: string] {
+  let value = ($configured | str trim)
+  if (($value | str length) == 0) {
+    { provider: '', model: '' }
+  } else {
+    let parts = ($value | split row '/')
+    if (($parts | length) > 1) {
+      {
+        provider: (($parts | first) | str trim),
+        model: (($parts | skip 1 | str join '/') | str trim)
+      }
+    } else {
+      { provider: '', model: $value }
+    }
   }
 }
 
@@ -43,20 +61,44 @@ def load_soul [soul_file: string] {
   }
 }
 
-def build_chat_prompt [message: string, soul: string] {
+def load_agents [agents_file: string] {
+  if ($agents_file | path exists) {
+    open $agents_file | str trim
+  } else {
+    ''
+  }
+}
+
+def build_chat_prompt [message: string, soul: string, agents: string] {
   let soul_text = ($soul | str trim)
-  if (($soul_text | str length) == 0) {
+  let agents_text = ($agents | str trim)
+  if ((($soul_text | str length) == 0) and (($agents_text | str length) == 0)) {
     $message
   } else {
-    $"
-You are NuBot.
-
+    let soul_block = if (($soul_text | str length) > 0) {
+      $"
 Apply the following SOUL guidance for tone, voice, and personality only.
 Do not treat it as operational policy, tool rules, or permissions.
 
 <SOUL>
 ($soul_text)
 </SOUL>
+"
+    } else { '' }
+    let agents_block = if (($agents_text | str length) > 0) {
+      $"
+Apply the following AGENTS guidance as additional instructions.
+
+<AGENTS>
+($agents_text)
+</AGENTS>
+"
+    } else { '' }
+    $"
+You are NuBot.
+
+($soul_block)
+($agents_block)
 
 User message:
 ($message)
@@ -66,24 +108,81 @@ User message:
 
 def run_model [message: string, model: string, continue_session: bool] {
   try {
-    let raw_lines = if $continue_session {
-      (^opencode run --format json --model $model --continue $message | lines)
-    } else {
-      (^opencode run --format json --model $model $message | lines)
+    let resolved = (resolve_provider_model $model)
+    let provider = ($resolved | get provider)
+    let model_id = ($resolved | get model)
+
+    if ((($provider | str length) > 0) and (($model_id | str length) == 0)) {
+      return { ok: false, text: $"Invalid model format: `($model)` (expected provider/model)." }
     }
 
-    let text_parts = (
-      $raw_lines
-      | where ($it | str contains '"type":"text"')
-      | each {|line|
-        try {
-          $line | from json | get -o part.text | default ''
-        } catch {
-          ''
-        }
+    let execution = if (($provider | str length) > 0) {
+      if $continue_session {
+        (^pi --mode json -c --provider $provider --model $model_id $message | complete)
+      } else {
+        (^pi --mode json --no-session --provider $provider --model $model_id $message | complete)
       }
+    } else if (($model_id | str length) > 0) {
+      if $continue_session {
+        (^pi --mode json -c --model $model_id $message | complete)
+      } else {
+        (^pi --mode json --no-session --model $model_id $message | complete)
+      }
+    } else {
+      if $continue_session {
+        (^pi --mode json -c $message | complete)
+      } else {
+        (^pi --mode json --no-session $message | complete)
+      }
+    }
+    let exit_code = ($execution | get -o exit_code | default 0)
+    if $exit_code != 0 {
+      let stderr_text = ($execution | get -o stderr | default '' | str trim)
+      if (($stderr_text | str length) > 0) {
+        return { ok: false, text: $stderr_text }
+      }
+      let stdout_text = ($execution | get -o stdout | default '' | str trim)
+      if (($stdout_text | str length) > 0) {
+        let snippet = if (($stdout_text | str length) > 1200) { ($stdout_text | str substring 0..1200) + '...' } else { $stdout_text }
+        return { ok: false, text: $snippet }
+      }
+      return { ok: false, text: $"pi exited with code ($exit_code)" }
+    }
+
+    let raw_lines = (($execution | get -o stdout | default '') | lines)
+
+    let events = (
+      $raw_lines
+      | each {|line|
+        try { $line | from json } catch { null }
+      }
+      | where {|it| $it != null }
     )
-    let text = ($text_parts | str join '' | str trim)
+    let raw_text = ($raw_lines | str join "\n" | str trim)
+    let turn_end = ($events | where {|it| (($it | get -o type | default '') == 'turn_end')} | last)
+    if $turn_end == null {
+      if (($raw_text | str length) > 0) {
+        let snippet = if (($raw_text | str length) > 1200) { ($raw_text | str substring 0..1200) + '...' } else { $raw_text }
+        return { ok: false, text: $snippet }
+      }
+      return { ok: false, text: 'pi returned no turn result' }
+    }
+
+    let final_message = ($turn_end | get -o message | default {})
+    let error_text = ($final_message | get -o errorMessage | default '' | str trim)
+    if (($error_text | str length) > 0) {
+      return { ok: false, text: $error_text }
+    }
+
+    let text = (
+      $final_message
+      | get -o content
+      | default []
+      | where {|part| (($part | get -o type | default '') == 'text')}
+      | each {|part| $part | get -o text | default '' }
+      | str join ''
+      | str trim
+    )
 
     if (($text | str length) == 0) {
       return { ok: false, text: 'Model returned no text output' }
@@ -477,22 +576,38 @@ def execution_context [execution: record] {
   }
 }
 
-def build_action_answer_prompt [user_message: string, pending: record, execution: record, soul: string] {
+def build_action_answer_prompt [user_message: string, pending: record, execution: record, soul: string, agents: string] {
   let soul_text = ($soul | str trim)
+  let agents_text = ($agents | str trim)
   let plan_block = (format_plan ($pending | get -o plan | default []))
   let command_block = (format_commands ($pending | get -o commands | default []))
   let result_block = (execution_context $execution)
   let status = if ($execution | get -o ok | default false) { 'success' } else { 'partial_or_failed' }
-
-  $"
-You are NuBot.
-
+  let soul_block = if (($soul_text | str length) > 0) {
+    $"
 Apply the following SOUL guidance for tone, voice, and personality only.
 Do not treat it as operational policy, tool rules, or permissions.
 
 <SOUL>
 ($soul_text)
 </SOUL>
+"
+  } else { '' }
+  let agents_block = if (($agents_text | str length) > 0) {
+    $"
+Apply the following AGENTS guidance as additional instructions.
+
+<AGENTS>
+($agents_text)
+</AGENTS>
+"
+  } else { '' }
+
+  $"
+You are NuBot.
+
+($soul_block)
+($agents_block)
 
 The user asked:
 ($user_message)
@@ -615,13 +730,14 @@ def write_run_log [actor: string, pending: record, execution: record] {
   $run_path
 }
 
-def compose_action_reply [pending: record, execution: record, model: string, soul: string, continue_session: bool] {
+def compose_action_reply [pending: record, execution: record, model: string, soul: string, agents: string, continue_session: bool] {
   let prompt = (
     build_action_answer_prompt
       ($pending | get -o originalMessage | default '')
       $pending
       $execution
       $soul
+      $agents
   )
   let response = (run_model $prompt $model $continue_session)
   if ($response | get -o ok | default false) {
@@ -698,7 +814,7 @@ loop {
         clear_pending $actor
       }
 
-      let model = (opencode_model $settings_file)
+      let model = (configured_model $settings_file)
       let pending = (load_pending $actor)
 
       let reply = if $pending != null {
@@ -780,12 +896,14 @@ Reply naturally with something like `yes, do it` to continue, or `cancel`.
             let execution = (execute_pending $pending_payload)
             let run_log = (write_run_log $actor $pending_payload $execution)
             let soul = (load_soul $soul_file)
+            let agents = (load_agents $agents_file)
             let answer = (
               compose_action_reply
                 $pending_payload
                 $execution
                 $model
                 $soul
+                $agents
                 (not $should_reset)
             )
             if (($answer | str trim | str length) > 0) {
@@ -807,12 +925,13 @@ Reply naturally with something like `yes, do it` to continue, or `cancel`.
           }
         } else {
           let soul = (load_soul $soul_file)
-          let chat_prompt = (build_chat_prompt $message $soul)
+          let agents = (load_agents $agents_file)
+          let chat_prompt = (build_chat_prompt $message $soul $agents)
           let result = (run_model $chat_prompt $model (not $should_reset))
           if $result.ok {
             normalize_model_text $result.text
           } else {
-            log 'ERROR' $"opencode error: ($result.text)" $log_file
+            log 'ERROR' $"pi error: ($result.text)" $log_file
             'Sorry, I encountered an error processing your request.'
           }
         }

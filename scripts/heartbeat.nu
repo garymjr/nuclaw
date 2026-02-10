@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 
 const script_dir = (path self | path dirname | path dirname)
-const state_dir = ($script_dir | path join '.nuclaw')
+const state_dir = ($nu.home-path | path join '.nuclaw')
 const settings_file = ($state_dir | path join 'settings.json')
 const heartbeat_file = ($state_dir | path join 'heartbeat.md')
 const queue_incoming = ($state_dir | path join 'queue' 'incoming')

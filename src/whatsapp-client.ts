@@ -9,13 +9,14 @@ import { Client, LocalAuth, Message, Chat } from 'whatsapp-web.js';
 import qrcode from 'qrcode-terminal';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 
-const SCRIPT_DIR = path.resolve(__dirname, '..');
-const QUEUE_INCOMING = path.join(SCRIPT_DIR, '.nuclaw/queue/incoming');
-const QUEUE_OUTGOING = path.join(SCRIPT_DIR, '.nuclaw/queue/outgoing');
-const LOG_FILE = path.join(SCRIPT_DIR, '.nuclaw/logs/whatsapp.log');
-const SESSION_DIR = path.join(SCRIPT_DIR, '.nuclaw/whatsapp-session');
-const SETTINGS_FILE = path.join(SCRIPT_DIR, '.nuclaw/settings.json');
+const STATE_DIR = path.join(os.homedir(), '.nuclaw');
+const QUEUE_INCOMING = path.join(STATE_DIR, 'queue/incoming');
+const QUEUE_OUTGOING = path.join(STATE_DIR, 'queue/outgoing');
+const LOG_FILE = path.join(STATE_DIR, 'logs/whatsapp.log');
+const SESSION_DIR = path.join(STATE_DIR, 'whatsapp-session');
+const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 
 // Ensure directories exist
 [QUEUE_INCOMING, QUEUE_OUTGOING, path.dirname(LOG_FILE), SESSION_DIR].forEach(dir => {
@@ -145,14 +146,14 @@ client.on('qr', (qr: string) => {
     qrcode.generate(qr, { small: true });
 
     // Save to file for nuclaw.nu to display (avoids tmux capture distortion)
-    const channelsDir = path.join(SCRIPT_DIR, '.nuclaw/channels');
+    const channelsDir = path.join(STATE_DIR, 'channels');
     if (!fs.existsSync(channelsDir)) {
         fs.mkdirSync(channelsDir, { recursive: true });
     }
     const qrFile = path.join(channelsDir, 'whatsapp_qr.txt');
     qrcode.generate(qr, { small: true }, (code) => {
         fs.writeFileSync(qrFile, code);
-        log('INFO', 'QR code saved to .nuclaw/channels/whatsapp_qr.txt');
+        log('INFO', `QR code saved to ${qrFile}`);
     });
 
     console.log('\n');
@@ -170,7 +171,7 @@ client.on('ready', () => {
     log('INFO', 'Listening for messages...');
 
     // Create ready flag for nuclaw.nu
-    const readyFile = path.join(SCRIPT_DIR, '.nuclaw/channels/whatsapp_ready');
+    const readyFile = path.join(STATE_DIR, 'channels/whatsapp_ready');
     fs.writeFileSync(readyFile, Date.now().toString());
 });
 
@@ -213,7 +214,7 @@ client.on('message_create', async (message: Message) => {
             log('INFO', '🔄 Reset command received');
 
             // Create reset flag
-            const resetFlagPath = path.join(SCRIPT_DIR, '.nuclaw/reset_flag');
+            const resetFlagPath = path.join(STATE_DIR, 'reset_flag');
             fs.writeFileSync(resetFlagPath, 'reset');
 
             // Reply immediately
@@ -313,7 +314,7 @@ client.on('disconnected', (reason: string) => {
     log('WARN', `WhatsApp disconnected: ${reason}`);
 
     // Remove ready flag
-    const readyFile = path.join(SCRIPT_DIR, '.nuclaw/channels/whatsapp_ready');
+    const readyFile = path.join(STATE_DIR, 'channels/whatsapp_ready');
     if (fs.existsSync(readyFile)) {
         fs.unlinkSync(readyFile);
     }
@@ -324,7 +325,7 @@ process.on('SIGINT', async () => {
     log('INFO', 'Shutting down WhatsApp client...');
 
     // Remove ready flag
-    const readyFile = path.join(SCRIPT_DIR, '.nuclaw/channels/whatsapp_ready');
+    const readyFile = path.join(STATE_DIR, 'channels/whatsapp_ready');
     if (fs.existsSync(readyFile)) {
         fs.unlinkSync(readyFile);
     }
@@ -337,7 +338,7 @@ process.on('SIGTERM', async () => {
     log('INFO', 'Shutting down WhatsApp client...');
 
     // Remove ready flag
-    const readyFile = path.join(SCRIPT_DIR, '.nuclaw/channels/whatsapp_ready');
+    const readyFile = path.join(STATE_DIR, 'channels/whatsapp_ready');
     if (fs.existsSync(readyFile)) {
         fs.unlinkSync(readyFile);
     }

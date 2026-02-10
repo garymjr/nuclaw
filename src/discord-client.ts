@@ -9,12 +9,13 @@ import { Client, Events, GatewayIntentBits, Partials, Message, TextBasedChannel 
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 
-const SCRIPT_DIR = path.resolve(__dirname, '..');
-const QUEUE_INCOMING = path.join(SCRIPT_DIR, '.nuclaw/queue/incoming');
-const QUEUE_OUTGOING = path.join(SCRIPT_DIR, '.nuclaw/queue/outgoing');
-const LOG_FILE = path.join(SCRIPT_DIR, '.nuclaw/logs/discord.log');
-const SETTINGS_FILE = path.join(SCRIPT_DIR, '.nuclaw/settings.json');
+const STATE_DIR = path.join(os.homedir(), '.nuclaw');
+const QUEUE_INCOMING = path.join(STATE_DIR, 'queue/incoming');
+const QUEUE_OUTGOING = path.join(STATE_DIR, 'queue/outgoing');
+const LOG_FILE = path.join(STATE_DIR, 'logs/discord.log');
+const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 
 // Ensure directories exist
 [QUEUE_INCOMING, QUEUE_OUTGOING, path.dirname(LOG_FILE)].forEach(dir => {
@@ -240,7 +241,7 @@ client.on(Events.MessageCreate, async (message: Message) => {
             log('INFO', 'Reset command received');
 
             // Create reset flag
-            const resetFlagPath = path.join(SCRIPT_DIR, '.nuclaw/reset_flag');
+            const resetFlagPath = path.join(STATE_DIR, 'reset_flag');
             fs.writeFileSync(resetFlagPath, 'reset');
 
             // Reply immediately

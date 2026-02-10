@@ -27,3 +27,5 @@ dist/
 .vscode/
 .idea/
 *.swp
+.tasks
+intent_response.json

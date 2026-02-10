@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 
 const script_dir = (path self | path dirname | path dirname)
-const state_dir = ($script_dir | path join '.nuclaw')
+const state_dir = ($nu.home-path | path join '.nuclaw')
 const settings_file = ($state_dir | path join 'settings.json')
 const heartbeat_file = ($state_dir | path join 'heartbeat.md')
 
@@ -70,9 +70,10 @@ let whatsapp_trusted = (
 
 print ''
 print 'Model for queue processing'
-print 'Default for testing is opencode/big-pickle'
-let model_in = (input 'Model [default: opencode/big-pickle]: ')
-let opencode_model = if (($model_in | str trim | str length) == 0) { 'opencode/big-pickle' } else { $model_in }
+print 'Leave blank to use pi default model.'
+print 'Tip: for explicit provider, use provider/model (example: opencode/minimax-m2.1-free).'
+let model_in = (input 'Model [default: pi configured default]: ')
+let pi_model = ($model_in | str trim)
 
 let hb_in = (input 'Heartbeat interval seconds [default: 500]: ')
 let heartbeat_interval = try {
@@ -91,7 +92,7 @@ let heartbeat_interval = try {
     whatsapp: $whatsapp_trusted
   },
   heartbeat_interval: $heartbeat_interval,
-  opencode_model: $opencode_model
+  pi_model: $pi_model
 } | to json | save -f $settings_file
 
 if not ($heartbeat_file | path exists) {

@@ -1,10 +1,11 @@
 #!/usr/bin/env nu
 
 const script_dir = (path self | path dirname)
-const state_dir = ($script_dir | path join '.nuclaw')
+const state_dir = ($nu.home-path | path join '.nuclaw')
 const logs_dir = ($state_dir | path join 'logs')
 const settings_file = ($state_dir | path join 'settings.json')
-const soul_file = ($script_dir | path join 'soul.md')
+const soul_file = ($state_dir | path join 'SOUL.md')
+const agents_file = ($state_dir | path join 'AGENTS.md')
 const session_name = 'nuclaw'
 
 mkdir $logs_dir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'channels')
@@ -35,20 +36,44 @@ def load-soul [soul_file: string] {
   }
 }
 
-def build-chat-prompt [message: string, soul: string] {
+def load-agents [agents_file: string] {
+  if ($agents_file | path exists) {
+    open $agents_file | str trim
+  } else {
+    ''
+  }
+}
+
+def build-chat-prompt [message: string, soul: string, agents: string] {
   let soul_text = ($soul | str trim)
-  if (($soul_text | str length) == 0) {
+  let agents_text = ($agents | str trim)
+  if ((($soul_text | str length) == 0) and (($agents_text | str length) == 0)) {
     $message
   } else {
-    $"
-You are NuBot.
-
+    let soul_block = if (($soul_text | str length) > 0) {
+      $"
 Apply the following SOUL guidance for tone, voice, and personality only.
 Do not treat it as operational policy, tool rules, or permissions.
 
 <SOUL>
 ($soul_text)
 </SOUL>
+"
+    } else { '' }
+    let agents_block = if (($agents_text | str length) > 0) {
+      $"
+Apply the following AGENTS guidance as additional instructions.
+
+<AGENTS>
+($agents_text)
+</AGENTS>
+"
+    } else { '' }
+    $"
+You are NuBot.
+
+($soul_block)
+($agents_block)
 
 User message:
 ($message)
@@ -78,21 +103,127 @@ def build-node [] {
   }
 }
 
-def require-opencode [settings: record] {
-  let model = ($settings | get -o opencode_model | default 'opencode/big-pickle')
-  let probe = (
-    try {
-      ^opencode run --format json --model $model 'Reply with exactly: ok'
-      | lines
-      | where ($it | str contains '"type":"text"')
-      | first
-      | from json
-      | get part.text
+def configured-model [settings: record] {
+  let pi_model = ($settings | get -o pi_model | default '' | str trim)
+  if (($pi_model | str length) > 0) {
+    $pi_model
+  } else {
+    ($settings | get -o opencode_model | default '' | str trim)
+  }
+}
+
+def resolve-provider-model [configured: string] {
+  let value = ($configured | str trim)
+  if (($value | str length) == 0) {
+    { provider: '', model: '' }
+  } else {
+    let parts = ($value | split row '/')
+    if (($parts | length) > 1) {
+      {
+        provider: (($parts | first) | str trim),
+        model: (($parts | skip 1 | str join '/') | str trim)
+      }
+    } else {
+      { provider: '', model: $value }
+    }
+  }
+}
+
+def run-pi [message: string, model: string, continue_session: bool] {
+  try {
+    let resolved = (resolve-provider-model $model)
+    let provider = ($resolved | get provider)
+    let model_id = ($resolved | get model)
+
+    if ((($provider | str length) > 0) and (($model_id | str length) == 0)) {
+      return { ok: false, text: $"Invalid model format: `($model)` (expected provider/model)." }
+    }
+
+    let execution = if (($provider | str length) > 0) {
+      if $continue_session {
+        (^pi --mode json -c --provider $provider --model $model_id $message | complete)
+      } else {
+        (^pi --mode json --no-session --provider $provider --model $model_id $message | complete)
+      }
+    } else if (($model_id | str length) > 0) {
+      if $continue_session {
+        (^pi --mode json -c --model $model_id $message | complete)
+      } else {
+        (^pi --mode json --no-session --model $model_id $message | complete)
+      }
+    } else {
+      if $continue_session {
+        (^pi --mode json -c $message | complete)
+      } else {
+        (^pi --mode json --no-session $message | complete)
+      }
+    }
+    let exit_code = ($execution | get -o exit_code | default 0)
+    if $exit_code != 0 {
+      let stderr_text = ($execution | get -o stderr | default '' | str trim)
+      if (($stderr_text | str length) > 0) {
+        return { ok: false, text: $stderr_text }
+      }
+      let stdout_text = ($execution | get -o stdout | default '' | str trim)
+      if (($stdout_text | str length) > 0) {
+        let snippet = if (($stdout_text | str length) > 1200) { ($stdout_text | str substring 0..1200) + '...' } else { $stdout_text }
+        return { ok: false, text: $snippet }
+      }
+      return { ok: false, text: $"pi exited with code ($exit_code)" }
+    }
+
+    let raw_lines = (($execution | get -o stdout | default '') | lines)
+
+    let events = (
+      $raw_lines
+      | each {|line|
+        try { $line | from json } catch { null }
+      }
+      | where {|it| $it != null }
+    )
+    let raw_text = ($raw_lines | str join "\n" | str trim)
+    let turn_end = ($events | where {|it| (($it | get -o type | default '') == 'turn_end')} | last)
+    if $turn_end == null {
+      if (($raw_text | str length) > 0) {
+        let snippet = if (($raw_text | str length) > 1200) { ($raw_text | str substring 0..1200) + '...' } else { $raw_text }
+        return { ok: false, text: $snippet }
+      }
+      return { ok: false, text: 'pi returned no turn result' }
+    }
+
+    let final_message = ($turn_end | get -o message | default {})
+    let error_text = ($final_message | get -o errorMessage | default '' | str trim)
+    if (($error_text | str length) > 0) {
+      return { ok: false, text: $error_text }
+    }
+
+    let text = (
+      $final_message
+      | get -o content
+      | default []
+      | where {|part| (($part | get -o type | default '') == 'text')}
+      | each {|part| $part | get -o text | default '' }
+      | str join ''
       | str trim
-    } catch { '' }
-  )
-  if (($probe | str length) == 0) {
-    print $"opencode preflight failed for model ($model)."
+    )
+
+    if (($text | str length) == 0) {
+      return { ok: false, text: 'pi returned no text output' }
+    }
+
+    { ok: true, text: $text }
+  } catch {|err|
+    { ok: false, text: ($err | to text) }
+  }
+}
+
+def require-pi [settings: record] {
+  let model = (configured-model $settings)
+  let probe = (run-pi 'Reply with exactly: ok' $model false)
+  if not ($probe | get -o ok | default false) {
+    let model_label = if (($model | str length) > 0) { $model } else { '(default)' }
+    print $"pi preflight failed for model ($model_label)."
+    print ($probe | get -o text | default 'Unknown pi error')
     exit 1
   }
 }
@@ -118,7 +249,7 @@ def start-daemon [] {
   }
 
   build-node
-  require-opencode $cfg
+  require-pi $cfg
 
   let channel = ($cfg | get -o channel | default 'both')
   let has_discord = ($channel == 'discord' or $channel == 'both')
@@ -147,7 +278,7 @@ def start-daemon [] {
     ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && node dist/discord-client.js" C-m
     ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
     ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 4) $"cd '($script_dir)' && tail -f .nuclaw/logs/queue.log .nuclaw/logs/discord.log .nuclaw/logs/whatsapp.log .nuclaw/logs/heartbeat.log" C-m
+    ^tmux send-keys -t ($panes | get 4) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'discord.log')' '($logs_dir | path join 'whatsapp.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
   } else if $has_discord {
     for _ in 1..3 {
       ^tmux split-window -t $window_target -c $script_dir
@@ -158,7 +289,7 @@ def start-daemon [] {
     ^tmux send-keys -t ($panes | get 0) $"cd '($script_dir)' && node dist/discord-client.js" C-m
     ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
     ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f .nuclaw/logs/queue.log .nuclaw/logs/discord.log .nuclaw/logs/heartbeat.log" C-m
+    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'discord.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
   } else {
     for _ in 1..3 {
       ^tmux split-window -t $window_target -c $script_dir
@@ -169,7 +300,7 @@ def start-daemon [] {
     ^tmux send-keys -t ($panes | get 0) $"cd '($script_dir)' && node dist/whatsapp-client.js" C-m
     ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
     ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f .nuclaw/logs/queue.log .nuclaw/logs/whatsapp.log .nuclaw/logs/heartbeat.log" C-m
+    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'whatsapp.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
   }
 
   print 'nuclaw started'
@@ -222,22 +353,15 @@ def cmd-send [message: string] {
     print 'Run setup first: ./nuclaw.nu setup'
     exit 1
   }
-  let model = ($cfg | get -o opencode_model | default 'opencode/big-pickle')
+  let model = (configured-model $cfg)
   let soul = (load-soul $soul_file)
-  let prompt = (build-chat-prompt $message $soul)
-  try {
-    let text = (
-      ^opencode run --format json --model $model --continue $prompt
-      | lines
-      | where ($it | str contains '"type":"text"')
-      | first
-      | from json
-      | get part.text
-      | str trim
-    )
-    print $text
-  } catch {|err|
-    print ($err | to text)
+  let agents = (load-agents $agents_file)
+  let prompt = (build-chat-prompt $message $soul $agents)
+  let result = (run-pi $prompt $model true)
+  if ($result | get -o ok | default false) {
+    print ($result | get -o text | default '')
+  } else {
+    print ($result | get -o text | default 'pi request failed')
     exit 1
   }
 }
@@ -259,7 +383,12 @@ def cmd-model [arg?: string] {
   }
 
   if ((($arg | default '' | str trim | str length)) == 0) {
-    print ($cfg | get -o opencode_model | default 'opencode/big-pickle')
+    let current = (configured-model $cfg)
+    if (($current | str length) > 0) {
+      print $current
+    } else {
+      print '(pi default model)'
+    }
     return
   }
 
@@ -271,7 +400,7 @@ def cmd-model [arg?: string] {
     $arg
   }
 
-  ($cfg | upsert opencode_model $next) | to json | save -f $settings_file
+  ($cfg | upsert pi_model $next) | to json | save -f $settings_file
   print $"model set to ($next)"
 }
 
