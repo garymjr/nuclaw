@@ -65,6 +65,10 @@ function log(level: string, message: string): void {
 
 // Split long messages for Discord's 2000 char limit
 function splitMessage(text: string, maxLength = 2000): string[] {
+    if (!text || text.trim().length === 0) {
+        return [];
+    }
+
     if (text.length <= maxLength) {
         return [text];
     }
@@ -91,11 +95,14 @@ function splitMessage(text: string, maxLength = 2000): string[] {
             splitIndex = maxLength;
         }
 
-        chunks.push(remaining.substring(0, splitIndex));
+        const chunk = remaining.substring(0, splitIndex);
+        if (chunk.trim().length > 0) {
+            chunks.push(chunk);
+        }
         remaining = remaining.substring(splitIndex).replace(/^\n/, '');
     }
 
-    return chunks;
+    return chunks.filter(chunk => chunk.trim().length > 0);
 }
 
 function channelCanSendTyping(channel: unknown): channel is { sendTyping: () => Promise<unknown> } {
@@ -220,7 +227,7 @@ client.on(Events.MessageCreate, async (message: Message) => {
 });
 
 // Watch for responses in outgoing queue
-function checkOutgoingQueue(): void {
+async function checkOutgoingQueue(): Promise<void> {
     try {
         const files = fs.readdirSync(QUEUE_OUTGOING)
             .filter(f => f.startsWith('discord_') && f.endsWith('.json'));
@@ -237,16 +244,19 @@ function checkOutgoingQueue(): void {
                 if (pending) {
                     // Split message if needed (Discord 2000 char limit)
                     const chunks = splitMessage(responseText);
+                    const safeChunks = chunks.length > 0
+                        ? chunks
+                        : ['I completed the task, but the response was empty. Ask me to retry.'];
 
                     // First chunk as reply, rest as follow-up messages
-                    pending.message.reply(chunks[0]);
-                    for (let i = 1; i < chunks.length; i++) {
+                    await pending.message.reply(safeChunks[0]);
+                    for (let i = 1; i < safeChunks.length; i++) {
                         if (channelCanSend(pending.message.channel)) {
-                            pending.message.channel.send(chunks[i]);
+                            await pending.message.channel.send(safeChunks[i]);
                         }
                     }
 
-                    log('INFO', `Sent response to ${sender} (${responseText.length} chars, ${chunks.length} message(s))`);
+                    log('INFO', `Sent response to ${sender} (${responseText.length} chars, ${safeChunks.length} message(s))`);
 
                     // Clean up
                     pendingMessages.delete(messageId);
@@ -267,7 +277,9 @@ function checkOutgoingQueue(): void {
 }
 
 // Check outgoing queue every second
-setInterval(checkOutgoingQueue, 1000);
+setInterval(() => {
+    void checkOutgoingQueue();
+}, 1000);
 
 // Refresh typing indicator every 8 seconds (Discord typing expires after ~10s)
 setInterval(() => {
@@ -291,6 +303,11 @@ process.on('SIGTERM', () => {
     log('INFO', 'Shutting down Discord client...');
     client.destroy();
     process.exit(0);
+});
+
+process.on('unhandledRejection', (reason) => {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    log('ERROR', `Unhandled rejection: ${message}`);
 });
 
 // Start client
