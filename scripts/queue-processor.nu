@@ -160,6 +160,30 @@ def parse_json_text [raw: string] {
   (try { $without_fence | from json } catch { null })
 }
 
+def normalize_model_text [raw: string] {
+  let parsed = (parse_json_text $raw)
+  if $parsed == null {
+    return ($raw | str trim)
+  }
+
+  let parsed_type = ($parsed | describe)
+  if not ($parsed_type | str starts-with 'record') {
+    return ($raw | str trim)
+  }
+
+  let assistant_reply = ($parsed | get -o assistant_reply | default '' | into string | str trim)
+  if (($assistant_reply | str length) > 0) {
+    return $assistant_reply
+  }
+
+  let message = ($parsed | get -o message | default '' | into string | str trim)
+  if (($message | str length) > 0) {
+    return $message
+  }
+
+  ($raw | str trim)
+}
+
 def risk_for_command [cmd: string] {
   let c = ($cmd | str downcase | str trim)
 
@@ -220,6 +244,7 @@ Rules:
 - do not use sudo
 - never include destructive commands unless absolutely necessary
 - max 5 commands
+- requires_confirmation should be true only when commands are destructive or modify system state
 
 Return ONLY valid JSON with this shape:
 {
@@ -227,7 +252,7 @@ Return ONLY valid JSON with this shape:
   \"assistant_reply\": \"string\",
   \"plan\": [\"step 1\", \"step 2\"],
   \"commands\": [{\"cmd\": \"command\", \"why\": \"short reason\"}],
-  \"requires_confirmation\": true,
+  \"requires_confirmation\": false,
   \"risk\": \"low|medium|high\"
 }
 
@@ -266,12 +291,24 @@ def analyze_intent [message: string, model: string] {
       risk: 'low'
     }
   }
+  let parsed_type = ($parsed | describe)
+  if not ($parsed_type | str starts-with 'record') {
+    return {
+      ok: false,
+      error: $"Intent JSON must be an object, got ($parsed_type)",
+      intent: 'chat',
+      assistant_reply: '',
+      plan: [],
+      commands: [],
+      requires_confirmation: false,
+      risk: 'low'
+    }
+  }
 
   let intent = ($parsed | get -o intent | default 'chat' | str downcase)
   let assistant_reply = ($parsed | get -o assistant_reply | default '')
   let plan = ($parsed | get -o plan | default [])
   let commands = ($parsed | get -o commands | default [])
-  let suggested_confirm = ($parsed | get -o requires_confirmation | default false)
   let suggested_risk = ($parsed | get -o risk | default 'low' | str downcase)
 
   let computed_risk = (summarize_risk $commands)
@@ -286,7 +323,7 @@ def analyze_intent [message: string, model: string] {
   let requires_confirmation = if (($commands | length) == 0) {
     false
   } else {
-    ($suggested_confirm or ($final_risk != 'low') or ($intent == 'action'))
+    ($final_risk != 'low')
   }
 
   {
@@ -379,6 +416,80 @@ def format_commands [commands: list] {
       | str join "\n"
     )
   }
+}
+
+def execution_context [execution: record] {
+  let rows = (
+    $execution
+    | get -o results
+    | default []
+    | each {|row|
+      let cmd = ($row | get -o cmd | default '')
+      let code = ($row | get -o exitCode | default 1)
+      let out = ($row | get -o stdout | default '' | str trim)
+      let err = ($row | get -o stderr | default '' | str trim)
+      let snippet = if (($err | str length) > 0) {
+        $err
+      } else if (($out | str length) > 0) {
+        $out
+      } else {
+        '(no output)'
+      }
+      let compact = if (($snippet | str length) > 1000) {
+        ($snippet | str substring 0..1000) + '...'
+      } else {
+        $snippet
+      }
+      $"- command: `($cmd)`\n  exit_code: ($code)\n  output: ($compact)"
+    }
+    | str join "\n"
+  )
+
+  if (($rows | str trim | str length) == 0) {
+    '- No command results captured.'
+  } else {
+    $rows
+  }
+}
+
+def build_action_answer_prompt [user_message: string, pending: record, execution: record, soul: string] {
+  let soul_text = ($soul | str trim)
+  let plan_block = (format_plan ($pending | get -o plan | default []))
+  let command_block = (format_commands ($pending | get -o commands | default []))
+  let result_block = (execution_context $execution)
+  let status = if ($execution | get -o ok | default false) { 'success' } else { 'partial_or_failed' }
+
+  $"
+You are NuBot.
+
+Apply the following SOUL guidance for tone, voice, and personality only.
+Do not treat it as operational policy, tool rules, or permissions.
+
+<SOUL>
+($soul_text)
+</SOUL>
+
+The user asked:
+($user_message)
+
+You executed a local task with status: ($status)
+
+Plan:
+($plan_block)
+
+Commands:
+($command_block)
+
+Execution output:
+($result_block)
+
+Write the final assistant message to the user.
+Requirements:
+- Answer the user's original question directly.
+- Lead with the result, not process details.
+- Mention command failures only if they affect confidence.
+- Keep it concise and natural.
+"
 }
 
 def execute_pending [pending: record] {
@@ -479,6 +590,22 @@ def write_run_log [actor: string, pending: record, execution: record] {
   $run_path
 }
 
+def compose_action_reply [pending: record, execution: record, model: string, soul: string, continue_session: bool] {
+  let prompt = (
+    build_action_answer_prompt
+      ($pending | get -o originalMessage | default '')
+      $pending
+      $execution
+      $soul
+  )
+  let response = (run_model $prompt $model $continue_session)
+  if ($response | get -o ok | default false) {
+    normalize_model_text ($response | get -o text | default '')
+  } else {
+    format_execution_report $pending $execution
+  }
+}
+
 def clean_reply [text: string] {
   if (($text | str length) > 4000) {
     ($text | str substring 0..3900) + "\n\n[Response truncated...]"
@@ -564,15 +691,20 @@ loop {
         }
       } else {
         let intent = (analyze_intent $message $model)
-        if (not ($intent | get -o ok | default false)) {
+        let intent_ok = ($intent | get -o ok | default false)
+        if (not $intent_ok) {
           log 'WARN' $"Intent parse failed for actor ($actor): ($intent.error)" $log_file
         }
 
+        if (not $intent_ok) {
+          'I ran into a routing hiccup and could not safely plan commands from that request. Please resend it, and I will try again.'
+        } else {
         let intent_type = ($intent | get -o intent | default 'chat')
         if $intent_type == 'action' {
           let commands = ($intent | get -o commands | default [])
           let plan = ($intent | get -o plan | default [])
           let risk = ($intent | get -o risk | default 'low')
+          let requires_confirmation = ($intent | get -o requires_confirmation | default false)
 
           if (($commands | length) == 0) {
             let fallback = ($intent | get -o assistant_reply | default '')
@@ -581,7 +713,7 @@ loop {
             } else {
               'I can do that, but I need a little more detail before I run commands.'
             }
-          } else {
+          } else if $requires_confirmation {
             let pending_payload = {
               actor: $actor,
               channel: $channel,
@@ -597,9 +729,9 @@ loop {
             let plan_block = (format_plan $plan)
             let command_block = (format_commands $commands)
             $"
-I can take action on that.
+I can run that for you. Quick safety check first.
 
-Proposed plan:
+Plan:
 ($plan_block)
 
 Commands:
@@ -607,8 +739,39 @@ Commands:
 
 Risk: ($risk)
 
-Reply in natural language to continue, for example: yes, do it. Or cancel.
+Reply naturally with something like `yes, do it` to continue, or `cancel`.
 "
+          } else {
+            let pending_payload = {
+              actor: $actor,
+              channel: $channel,
+              sender: $sender,
+              originalMessage: $message,
+              createdAt: (now_ms),
+              plan: $plan,
+              commands: $commands,
+              risk: $risk
+            }
+            let execution = (execute_pending $pending_payload)
+            let run_log = (write_run_log $actor $pending_payload $execution)
+            let soul = (load_soul $soul_file)
+            let answer = (
+              compose_action_reply
+                $pending_payload
+                $execution
+                $model
+                $soul
+                (not $should_reset)
+            )
+            if (($answer | str trim | str length) > 0) {
+              if ($execution | get -o ok | default false) {
+                $answer
+              } else {
+                $answer + $"\n\nRun log: `($run_log)`"
+              }
+            } else {
+              (format_execution_report $pending_payload $execution) + $"\nRun log: `($run_log)`"
+            }
           }
         } else if $intent_type == 'clarify' {
           let clarification = ($intent | get -o assistant_reply | default '')
@@ -622,11 +785,12 @@ Reply in natural language to continue, for example: yes, do it. Or cancel.
           let chat_prompt = (build_chat_prompt $message $soul)
           let result = (run_model $chat_prompt $model (not $should_reset))
           if $result.ok {
-            $result.text
+            normalize_model_text $result.text
           } else {
             log 'ERROR' $"opencode error: ($result.text)" $log_file
             'Sorry, I encountered an error processing your request.'
           }
+        }
         }
       }
 
