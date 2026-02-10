@@ -14,6 +14,7 @@ const SCRIPT_DIR = path.resolve(__dirname, '..');
 const QUEUE_INCOMING = path.join(SCRIPT_DIR, '.nuclaw/queue/incoming');
 const QUEUE_OUTGOING = path.join(SCRIPT_DIR, '.nuclaw/queue/outgoing');
 const LOG_FILE = path.join(SCRIPT_DIR, '.nuclaw/logs/discord.log');
+const SETTINGS_FILE = path.join(SCRIPT_DIR, '.nuclaw/settings.json');
 
 // Ensure directories exist
 [QUEUE_INCOMING, QUEUE_OUTGOING, path.dirname(LOG_FILE)].forEach(dir => {
@@ -50,6 +51,11 @@ interface ResponseData {
     originalMessage: string;
     timestamp: number;
     messageId: string;
+}
+
+interface AccessConfig {
+    owner: string;
+    trustedUsers: string[];
 }
 
 // Track pending messages (waiting for response)
@@ -113,6 +119,59 @@ function channelCanSend(channel: unknown): channel is { send: (content: string) 
     return !!channel && typeof (channel as { send?: unknown }).send === 'function';
 }
 
+function parseString(value: unknown): string {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseStringArray(value: unknown): string[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    return value
+        .map(item => (typeof item === 'string' ? item.trim() : ''))
+        .filter(item => item.length > 0);
+}
+
+function loadDiscordAccessConfig(): AccessConfig {
+    if (!fs.existsSync(SETTINGS_FILE)) {
+        return { owner: '', trustedUsers: [] };
+    }
+
+    try {
+        const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as Record<string, unknown>;
+        const ownerRecord = (raw.owner ?? {}) as Record<string, unknown>;
+        const trustedRecord = (raw.trusted_users ?? {}) as Record<string, unknown>;
+
+        const owner = parseString(ownerRecord.discord ?? raw.discord_owner);
+        const trustedUsers = parseStringArray(trustedRecord.discord ?? raw.discord_trusted_users);
+        return { owner, trustedUsers };
+    } catch (error) {
+        log('WARN', `Failed to parse settings.json for access control: ${(error as Error).message}`);
+        return { owner: '', trustedUsers: [] };
+    }
+}
+
+function buildAllowedUserIds(config: AccessConfig): Set<string> {
+    const allowed = new Set<string>();
+    if (config.owner.length > 0) {
+        allowed.add(config.owner);
+    }
+    for (const trusted of config.trustedUsers) {
+        if (trusted.length > 0) {
+            allowed.add(trusted);
+        }
+    }
+    return allowed;
+}
+
+const discordAccessConfig = loadDiscordAccessConfig();
+const allowedDiscordUserIds = buildAllowedUserIds(discordAccessConfig);
+if (allowedDiscordUserIds.size === 0) {
+    log('WARN', 'No Discord owner/trusted users configured. Bot will ignore all incoming Discord messages.');
+} else {
+    log('INFO', `Discord access control enabled for ${allowedDiscordUserIds.size} user(s).`);
+}
+
 // Initialize Discord client
 const client = new Client({
     intents: [
@@ -138,6 +197,11 @@ client.on(Events.MessageCreate, async (message: Message) => {
     try {
         // Skip bot messages
         if (message.author.bot) {
+            return;
+        }
+
+        if (!allowedDiscordUserIds.has(message.author.id)) {
+            log('INFO', `Ignoring unauthorized Discord user ${message.author.id}`);
             return;
         }
 

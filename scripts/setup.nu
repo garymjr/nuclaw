@@ -32,6 +32,42 @@ let discord_token = if ($channel == 'discord' or $channel == 'both') {
   ''
 }
 
+let discord_owner = if ($channel == 'discord' or $channel == 'both') {
+  input 'Discord owner user ID: '
+} else {
+  ''
+}
+
+let discord_trusted_raw = if ($channel == 'discord' or $channel == 'both') {
+  input 'Discord trusted user IDs (comma-separated, optional): '
+} else {
+  ''
+}
+let discord_trusted = (
+  $discord_trusted_raw
+  | split row ','
+  | each {|it| $it | str trim }
+  | where {|it| ($it | str length) > 0 }
+)
+
+let whatsapp_owner = if ($channel == 'whatsapp' or $channel == 'both') {
+  input 'WhatsApp owner ID (example: 15551234567@c.us): '
+} else {
+  ''
+}
+
+let whatsapp_trusted_raw = if ($channel == 'whatsapp' or $channel == 'both') {
+  input 'WhatsApp trusted IDs (comma-separated, optional): '
+} else {
+  ''
+}
+let whatsapp_trusted = (
+  $whatsapp_trusted_raw
+  | split row ','
+  | each {|it| $it | str trim }
+  | where {|it| ($it | str length) > 0 }
+)
+
 print ''
 print 'Model for queue processing'
 print 'Default for testing is opencode/big-pickle'
@@ -46,6 +82,14 @@ let heartbeat_interval = try {
 {
   channel: $channel,
   discord_bot_token: $discord_token,
+  owner: {
+    discord: ($discord_owner | str trim),
+    whatsapp: ($whatsapp_owner | str trim)
+  },
+  trusted_users: {
+    discord: $discord_trusted,
+    whatsapp: $whatsapp_trusted
+  },
   heartbeat_interval: $heartbeat_interval,
   opencode_model: $opencode_model
 } | to json | save -f $settings_file

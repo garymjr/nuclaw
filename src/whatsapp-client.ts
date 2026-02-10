@@ -15,6 +15,7 @@ const QUEUE_INCOMING = path.join(SCRIPT_DIR, '.nuclaw/queue/incoming');
 const QUEUE_OUTGOING = path.join(SCRIPT_DIR, '.nuclaw/queue/outgoing');
 const LOG_FILE = path.join(SCRIPT_DIR, '.nuclaw/logs/whatsapp.log');
 const SESSION_DIR = path.join(SCRIPT_DIR, '.nuclaw/whatsapp-session');
+const SETTINGS_FILE = path.join(SCRIPT_DIR, '.nuclaw/settings.json');
 
 // Ensure directories exist
 [QUEUE_INCOMING, QUEUE_OUTGOING, path.dirname(LOG_FILE), SESSION_DIR].forEach(dir => {
@@ -47,6 +48,11 @@ interface ResponseData {
     messageId: string;
 }
 
+interface AccessConfig {
+    owner: string;
+    trustedUsers: string[];
+}
+
 // Track pending messages (waiting for response)
 const pendingMessages = new Map<string, PendingMessage>();
 
@@ -56,6 +62,59 @@ function log(level: string, message: string): void {
     const logMessage = `[${timestamp}] [${level}] ${message}\n`;
     console.log(logMessage.trim());
     fs.appendFileSync(LOG_FILE, logMessage);
+}
+
+function parseString(value: unknown): string {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseStringArray(value: unknown): string[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    return value
+        .map(item => (typeof item === 'string' ? item.trim() : ''))
+        .filter(item => item.length > 0);
+}
+
+function loadWhatsAppAccessConfig(): AccessConfig {
+    if (!fs.existsSync(SETTINGS_FILE)) {
+        return { owner: '', trustedUsers: [] };
+    }
+
+    try {
+        const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as Record<string, unknown>;
+        const ownerRecord = (raw.owner ?? {}) as Record<string, unknown>;
+        const trustedRecord = (raw.trusted_users ?? {}) as Record<string, unknown>;
+
+        const owner = parseString(ownerRecord.whatsapp ?? raw.whatsapp_owner);
+        const trustedUsers = parseStringArray(trustedRecord.whatsapp ?? raw.whatsapp_trusted_users);
+        return { owner, trustedUsers };
+    } catch (error) {
+        log('WARN', `Failed to parse settings.json for access control: ${(error as Error).message}`);
+        return { owner: '', trustedUsers: [] };
+    }
+}
+
+function buildAllowedUserIds(config: AccessConfig): Set<string> {
+    const allowed = new Set<string>();
+    if (config.owner.length > 0) {
+        allowed.add(config.owner);
+    }
+    for (const trusted of config.trustedUsers) {
+        if (trusted.length > 0) {
+            allowed.add(trusted);
+        }
+    }
+    return allowed;
+}
+
+const whatsappAccessConfig = loadWhatsAppAccessConfig();
+const allowedWhatsAppUserIds = buildAllowedUserIds(whatsappAccessConfig);
+if (allowedWhatsAppUserIds.size === 0) {
+    log('WARN', 'No WhatsApp owner/trusted users configured. Bot will ignore all incoming WhatsApp messages.');
+} else {
+    log('INFO', `WhatsApp access control enabled for ${allowedWhatsAppUserIds.size} user(s).`);
 }
 
 // Initialize WhatsApp client
@@ -120,6 +179,11 @@ client.on('message_create', async (message: Message) => {
     try {
         // Skip outgoing messages
         if (message.fromMe) {
+            return;
+        }
+
+        if (!allowedWhatsAppUserIds.has(message.from)) {
+            log('INFO', `Ignoring unauthorized WhatsApp user ${message.from}`);
             return;
         }
 
