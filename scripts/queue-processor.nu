@@ -66,19 +66,29 @@ User message:
 
 def run_model [message: string, model: string, continue_session: bool] {
   try {
-    let line = if $continue_session {
-      (^opencode run --format json --model $model --continue $message
-      | lines
-      | where ($it | str contains '"type":"text"')
-      | first)
+    let raw_lines = if $continue_session {
+      (^opencode run --format json --model $model --continue $message | lines)
     } else {
-      (^opencode run --format json --model $model $message
-      | lines
-      | where ($it | str contains '"type":"text"')
-      | first)
+      (^opencode run --format json --model $model $message | lines)
     }
 
-    let text = ($line | from json | get part.text | str trim)
+    let text_parts = (
+      $raw_lines
+      | where ($it | str contains '"type":"text"')
+      | each {|line|
+        try {
+          $line | from json | get -o part.text | default ''
+        } catch {
+          ''
+        }
+      }
+    )
+    let text = ($text_parts | str join '' | str trim)
+
+    if (($text | str length) == 0) {
+      return { ok: false, text: 'Model returned no text output' }
+    }
+
     { ok: true, text: $text }
   } catch {|err|
     { ok: false, text: ($err | to text) }
@@ -156,8 +166,23 @@ def parse_json_text [raw: string] {
     | str replace -ar '\\s*```$' ''
     | str trim
   )
+  let fenced = (try { $without_fence | from json } catch { null })
+  if $fenced != null {
+    return $fenced
+  }
 
-  (try { $without_fence | from json } catch { null })
+  let extracted_matches = (
+    $without_fence
+    | parse -r '(?s)(\{.*\})'
+    | get -o capture0
+    | default []
+  )
+  if (($extracted_matches | length) == 0) {
+    return null
+  }
+  let extracted = ($extracted_matches | first)
+
+  (try { $extracted | from json } catch { null })
 }
 
 def normalize_model_text [raw: string] {
