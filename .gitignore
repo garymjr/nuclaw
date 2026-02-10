@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# TypeScript build output
+dist/
+
+# NuClaw runtime files
+.nuclaw/logs/
+.nuclaw/channels
+.nuclaw/whatsapp-session/
+.nuclaw/queue/
+.nuclaw/reset_flag
+.nuclaw/settings.json
+.wwebjs_cache
+*.log
+
+# Environment variables
+.env
+.env.*
+
+# OS files
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
