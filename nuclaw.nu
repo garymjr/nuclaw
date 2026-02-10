@@ -6,7 +6,7 @@ const logs_dir = ($state_dir | path join 'logs')
 const settings_file = ($state_dir | path join 'settings.json')
 const soul_file = ($state_dir | path join 'SOUL.md')
 const agents_file = ($state_dir | path join 'AGENTS.md')
-const session_name = 'nuclaw'
+const pid_dir = ($state_dir | path join 'pids')
 
 mkdir $logs_dir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'channels')
 
@@ -25,7 +25,7 @@ def write-discord-env [script_dir: string, token: string] {
 }
 
 def ensure-runtime [] {
-  mkdir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'logs') ($state_dir | path join 'channels')
+  mkdir ($state_dir | path join 'queue' 'incoming') ($state_dir | path join 'queue' 'processing') ($state_dir | path join 'queue' 'outgoing') ($state_dir | path join 'logs') ($state_dir | path join 'channels') $pid_dir
 }
 
 def load-soul [soul_file: string] {
@@ -228,11 +228,131 @@ def require-pi [settings: record] {
   }
 }
 
+def tracked-services [] {
+  ['whatsapp', 'discord', 'queue', 'heartbeat']
+}
+
+def pid-file [name: string] {
+  ($pid_dir | path join $"($name).pid")
+}
+
+def service-pid [name: string] {
+  let file = (pid-file $name)
+  if ($file | path exists) {
+    try {
+      open $file | str trim | into int
+    } catch {
+      null
+    }
+  } else {
+    null
+  }
+}
+
+def process-running [pid: int] {
+  ((^sh -c $"kill -0 ($pid) 2>/dev/null" | complete).exit_code == 0)
+}
+
+def service-running [name: string] {
+  let pid = (service-pid $name)
+  if $pid == null {
+    false
+  } else {
+    process-running $pid
+  }
+}
+
+def cleanup-stale-pids [] {
+  for name in (tracked-services) {
+    let pid = (service-pid $name)
+    if ($pid != null) and (not (process-running $pid)) {
+      rm -f (pid-file $name)
+    }
+  }
+}
+
+def start-service [name: string, command: string] {
+  let daemon_log = ($logs_dir | path join 'daemon.log')
+  let launch = (
+    ^python3 -c '
+import subprocess
+import sys
+
+cwd = sys.argv[1]
+log_path = sys.argv[2]
+command = sys.argv[3]
+
+with open(log_path, "ab", buffering=0) as log_handle:
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+print(proc.pid)
+' $script_dir $daemon_log $command | complete
+  )
+  let exit_code = ($launch | get -o exit_code | default 1)
+  if $exit_code != 0 {
+    let stderr_text = ($launch | get -o stderr | default '' | str trim)
+    return {
+      ok: false,
+      service: $name,
+      error: (if (($stderr_text | str length) > 0) { $stderr_text } else { 'failed to launch process' })
+    }
+  }
+
+  let pid_text = ($launch | get -o stdout | default '' | str trim)
+  if (($pid_text | str length) == 0) {
+    return { ok: false, service: $name, error: 'launcher returned no pid' }
+  }
+
+  let pid = (try { $pid_text | into int } catch { null })
+  if $pid == null {
+    return { ok: false, service: $name, error: $"invalid pid output: ($pid_text)" }
+  }
+
+  $pid_text | save -f (pid-file $name)
+  sleep 300ms
+  if not (process-running $pid) {
+    rm -f (pid-file $name)
+    return { ok: false, service: $name, error: $"process exited immediately (pid ($pid))" }
+  }
+
+  { ok: true, service: $name, pid: $pid }
+}
+
+def stop-service [name: string] {
+  let pid = (service-pid $name)
+  if $pid == null {
+    rm -f (pid-file $name)
+    return
+  }
+
+  if (process-running $pid) {
+    ^kill $pid | complete | ignore
+    sleep 500ms
+    if (process-running $pid) {
+      ^kill -9 $pid | complete | ignore
+    }
+  }
+
+  rm -f (pid-file $name)
+}
+
 def start-daemon [] {
   ensure-runtime
+  cleanup-stale-pids
 
-  if ((^tmux has-session -t $session_name | complete).exit_code == 0) {
-    print 'nuclaw session already running'
+  let already_running = (
+    tracked-services
+    | where {|name| service-running $name }
+  )
+  if (($already_running | length) > 0) {
+    print $"nuclaw already running: (($already_running | str join ', '))"
     exit 1
   }
 
@@ -249,7 +369,6 @@ def start-daemon [] {
   }
 
   build-node
-  require-pi $cfg
 
   let channel = ($cfg | get -o channel | default 'both')
   let has_discord = ($channel == 'discord' or $channel == 'both')
@@ -264,53 +383,48 @@ def start-daemon [] {
     write-discord-env $script_dir $token
   }
 
-  ^tmux new-session -d -s $session_name -n nuclaw -c $script_dir
-  let window_target = ($"($session_name):nuclaw")
+  mut services = [
+    { name: 'queue', cmd: 'nu scripts/queue-processor.nu' }
+    { name: 'heartbeat', cmd: 'nu scripts/heartbeat.nu' }
+  ]
+  if $has_discord {
+    $services = ($services | append { name: 'discord', cmd: 'node dist/discord-client.js' })
+  }
+  if $has_whatsapp {
+    $services = ($services | append { name: 'whatsapp', cmd: 'node dist/whatsapp-client.js' })
+  }
 
-  if ($has_discord and $has_whatsapp) {
-    for _ in 1..4 {
-      ^tmux split-window -t $window_target -c $script_dir
+  mut failures = []
+  for service in $services {
+    let result = (start-service ($service | get name) ($service | get cmd))
+    if not ($result | get -o ok | default false) {
+      $failures = ($failures | append $result)
     }
-    ^tmux select-layout -t $window_target tiled
-    let panes = (^tmux list-panes -t $window_target -F '#{pane_id}' | lines)
+  }
 
-    ^tmux send-keys -t ($panes | get 0) $"cd '($script_dir)' && node dist/whatsapp-client.js" C-m
-    ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && node dist/discord-client.js" C-m
-    ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
-    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 4) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'discord.log')' '($logs_dir | path join 'whatsapp.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
-  } else if $has_discord {
-    for _ in 1..3 {
-      ^tmux split-window -t $window_target -c $script_dir
+  if (($failures | length) > 0) {
+    print 'Failed to start one or more services:'
+    for item in $failures {
+      let name = ($item | get -o service | default 'unknown')
+      let err = ($item | get -o error | default 'unknown error')
+      print $"- ($name): ($err)"
     }
-    ^tmux select-layout -t $window_target tiled
-    let panes = (^tmux list-panes -t $window_target -F '#{pane_id}' | lines)
-
-    ^tmux send-keys -t ($panes | get 0) $"cd '($script_dir)' && node dist/discord-client.js" C-m
-    ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
-    ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'discord.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
-  } else {
-    for _ in 1..3 {
-      ^tmux split-window -t $window_target -c $script_dir
-    }
-    ^tmux select-layout -t $window_target tiled
-    let panes = (^tmux list-panes -t $window_target -F '#{pane_id}' | lines)
-
-    ^tmux send-keys -t ($panes | get 0) $"cd '($script_dir)' && node dist/whatsapp-client.js" C-m
-    ^tmux send-keys -t ($panes | get 1) $"cd '($script_dir)' && nu scripts/queue-processor.nu" C-m
-    ^tmux send-keys -t ($panes | get 2) $"cd '($script_dir)' && nu scripts/heartbeat.nu" C-m
-    ^tmux send-keys -t ($panes | get 3) $"cd '($script_dir)' && tail -f '($logs_dir | path join 'queue.log')' '($logs_dir | path join 'whatsapp.log')' '($logs_dir | path join 'heartbeat.log')'" C-m
+    stop-daemon
+    exit 1
   }
 
   print 'nuclaw started'
-  print $"Attach: tmux attach -t ($session_name)"
+  print 'View combined logs: ./nuclaw.nu logs all'
 }
 
 def stop-daemon [] {
-  if ((^tmux has-session -t $session_name | complete).exit_code == 0) {
-    ^tmux kill-session -t $session_name
+  for service in (tracked-services) {
+    stop-service $service
   }
+
+  cleanup-stale-pids
+
+  # Legacy safety net for processes started before pid tracking
   ^pkill -f 'dist/whatsapp-client.js' | complete | ignore
   ^pkill -f 'dist/discord-client.js' | complete | ignore
   ^pkill -f 'scripts/queue-processor.nu' | complete | ignore
@@ -319,13 +433,29 @@ def stop-daemon [] {
 }
 
 def status-daemon [] {
+  cleanup-stale-pids
+
   print 'NuClaw Status'
   print '============='
-  if ((^tmux has-session -t $session_name | complete).exit_code == 0) {
-    print 'tmux: running'
-  } else {
-    print 'tmux: not running'
+
+  let running_count = (
+    tracked-services
+    | where {|name| service-running $name }
+    | length
+  )
+  print $"processes: ($running_count) running"
+
+  for service in (tracked-services) {
+    let pid = (service-pid $service)
+    if $pid == null {
+      print $"($service): stopped"
+    } else if (process-running $pid) {
+      print $"($service): running pid=($pid)"
+    } else {
+      print $"($service): stopped"
+    }
   }
+
   print ''
   print 'Recent queue logs:'
   if (($logs_dir | path join 'queue.log') | path exists) {
@@ -336,7 +466,13 @@ def status-daemon [] {
 }
 
 def cmd-logs [which?: string] {
-  let target = match ($which | default 'queue') {
+  let selected = ($which | default 'queue')
+  if $selected == 'all' {
+    ^tail -f ($logs_dir | path join 'queue.log') ($logs_dir | path join 'discord.log') ($logs_dir | path join 'whatsapp.log') ($logs_dir | path join 'heartbeat.log') ($logs_dir | path join 'daemon.log')
+    return
+  }
+
+  let target = match $selected {
     'queue' => ($logs_dir | path join 'queue.log')
     'discord' => ($logs_dir | path join 'discord.log')
     'whatsapp' => ($logs_dir | path join 'whatsapp.log')
@@ -450,9 +586,10 @@ def main [
       }
       cmd-channels-reset ($arg2 | default '')
     }
-    'attach' => { ^tmux attach -t $session_name }
+    'attach' => { cmd-logs 'all' }
     _ => {
       print 'NuClaw commands: start|stop|restart|status|setup|send|reset|logs|model|channels|attach'
+      print 'attach is an alias for: logs all'
     }
   }
 }

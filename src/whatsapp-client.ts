@@ -142,10 +142,10 @@ client.on('qr', (qr: string) => {
     log('INFO', 'Scan this QR code with WhatsApp:');
     console.log('\n');
 
-    // Display in tmux pane
+    // Display in terminal output
     qrcode.generate(qr, { small: true });
 
-    // Save to file for nuclaw.nu to display (avoids tmux capture distortion)
+    // Save to file for nuclaw.nu to display
     const channelsDir = path.join(STATE_DIR, 'channels');
     if (!fs.existsSync(channelsDir)) {
         fs.mkdirSync(channelsDir, { recursive: true });
