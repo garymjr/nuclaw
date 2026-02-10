@@ -468,7 +468,13 @@ def status-daemon [] {
 def cmd-logs [which?: string] {
   let selected = ($which | default 'queue')
   if $selected == 'all' {
-    ^tail -f ($logs_dir | path join 'queue.log') ($logs_dir | path join 'discord.log') ($logs_dir | path join 'whatsapp.log') ($logs_dir | path join 'heartbeat.log') ($logs_dir | path join 'daemon.log')
+    follow-logs [
+      ($logs_dir | path join 'queue.log')
+      ($logs_dir | path join 'discord.log')
+      ($logs_dir | path join 'whatsapp.log')
+      ($logs_dir | path join 'heartbeat.log')
+      ($logs_dir | path join 'daemon.log')
+    ]
     return
   }
 
@@ -480,7 +486,11 @@ def cmd-logs [which?: string] {
     'daemon' => ($logs_dir | path join 'daemon.log')
     _ => ($logs_dir | path join 'queue.log')
   }
-  ^tail -f $target
+  follow-logs [$target]
+}
+
+def follow-logs [targets: list<string>] {
+  do -i { ^tail -f ...$targets }
 }
 
 def cmd-send [message: string] {
