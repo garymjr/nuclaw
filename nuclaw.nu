@@ -490,7 +490,7 @@ def cmd-logs [which?: string] {
 }
 
 def follow-logs [targets: list<string>] {
-  do -i { ^tail -f ...$targets }
+  exec tail -q -f ...$targets
 }
 
 def cmd-send [message: string] {

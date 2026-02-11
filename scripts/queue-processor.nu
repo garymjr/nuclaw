@@ -16,7 +16,7 @@ const runs_dir = ($state_dir | path join 'runs')
 mkdir $queue_incoming $queue_processing $queue_outgoing ($state_dir | path join 'logs') $agent_pending_dir $runs_dir
 
 def log [level: string, message: string, log_file: string] {
-  let ts = (date now | format date '%Y-%m-%dT%H:%M:%S%.3f%z')
+  let ts = (date now | date to-timezone UTC | format date '%Y-%m-%dT%H:%M:%S%.3fZ')
   let row = $"[($ts)] [($level)] ($message)"
   print $row
   ($row + "\n") | save --append $log_file

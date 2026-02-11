@@ -11,8 +11,8 @@ const log_file = ($state_dir | path join 'logs' 'heartbeat.log')
 mkdir $queue_incoming $queue_outgoing ($state_dir | path join 'logs')
 
 def log [message: string, log_file: string] {
-  let ts = (date now | format date '%Y-%m-%d %H:%M:%S')
-  let row = $"[($ts)] ($message)"
+  let ts = (date now | date to-timezone UTC | format date '%Y-%m-%dT%H:%M:%S%.3fZ')
+  let row = $"[($ts)] [INFO] ($message)"
   print $row
   ($row + "\n") | save --append $log_file
 }
